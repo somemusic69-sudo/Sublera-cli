@@ -189,7 +189,7 @@ jobs:
         with:
           pattern: engine-*
           merge-multiple: true
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: sublera-llama-*.tar.gz
       - name: GitHub release
