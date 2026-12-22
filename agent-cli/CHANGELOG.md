@@ -6,6 +6,20 @@ names, flags, `SUBLET_*` variables, `agent.json` keys, exit codes, the
 `--json` output of `doctor` and `config` (versioned by `schemaVersion`), and
 the files under `~/.sublet`. A change to any of these needs a major version.
 
+## [1.6.1] - 2026-12-22
+
+### Fixed
+- `sublera jobs --claim` and `sublera start <code>` stop waiting when the renter declines the offer, picks
+  another host, or the request is cancelled or expires. Before, the terminal waited until Ctrl+C. Servers that
+  do not yet send that notice are asked every few seconds instead.
+- `sublera health` says the agent is not running instead of printing a missing-file error.
+- An empty `sublera jobs` list points at the Market page. `/board/new` no longer exists.
+- Messages that ask for a host key name `SUBLERA_KEY`. `SUBLET_KEY` still works.
+
+### Changed
+- Node.js 22 or newer is required. The `tar` package that unpacks llama.cpp only publishes security fixes
+  for its version 8 line, and that line needs Node 22. `ws` is updated too.
+
 ## [1.6.0] - 2026-11-20
 
 ### Added

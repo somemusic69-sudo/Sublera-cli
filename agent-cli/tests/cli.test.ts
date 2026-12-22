@@ -47,7 +47,7 @@ test('unattended commands fail fast without starting browser login', async (t) =
   for (const command of [['start'], ['login'], ['host', 'https://huggingface.co/a/b/resolve/main/x.gguf']]) {
     const result = await cli(dir, [...command, '--non-interactive', '--json'], { SUBLET_SERVER: 'http://127.0.0.1:9', SUBLET_LOG_FILE: 'off' });
     assert.equal(result.code, 2, result.err);
-    assert.match(JSON.parse(result.out).error, /host key|SUBLET_KEY/);
+    assert.match(JSON.parse(result.out).error, /host key|SUBLERA_KEY/);
     assert.doesNotMatch(result.out, /verificationUrl|deviceCode/);
   }
 });

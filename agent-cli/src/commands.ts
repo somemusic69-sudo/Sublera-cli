@@ -77,10 +77,10 @@ async function resolvedConfig(flags: GlobalFlags, requireToken: boolean): Promis
   const existing = await readConfigFile();
   const server = serverFor(flags, existing?.server);
   if (!flags.token && existing?.token && server !== normalizeServer(existing.server)) {
-    throw new UsageError('The saved host key belongs to a different server. Log in to the selected server or explicitly supply its key with SUBLET_KEY.');
+    throw new UsageError('The saved host key belongs to a different server. Log in to the selected server or explicitly supply its key with SUBLERA_KEY.');
   }
   const token = flags.token || existing?.token || '';
-  if (!token && requireToken) throw new UsageError('No host key. Run: sublera login, or set SUBLET_KEY');
+  if (!token && requireToken) throw new UsageError('No host key. Run: sublera login, or set SUBLERA_KEY');
   const wsPath = flags.wsPath || brandEnv(process.env, 'SUBLET_WS_PATH') || existing?.wsPath || DEFAULT_WS_PATH;
   try { wsUrl(server, wsPath); } catch (error) {
     throw new UsageError(error instanceof Error ? error.message : 'Invalid tunnel URL');
@@ -182,7 +182,7 @@ async function saveHostKey(server: string, token: string, flags: GlobalFlags): P
 export async function readyConfig(flags: GlobalFlags, logger: Logger): Promise<AgentConfig> {
   const cfg = await resolvedConfig(flags, false);
   if (cfg.token) return cfg;
-  if (flags.nonInteractive) throw new UsageError('No host key in non-interactive mode. Run sublera login once, or set SUBLET_KEY.');
+  if (flags.nonInteractive) throw new UsageError('No host key in non-interactive mode. Run sublera login once, or set SUBLERA_KEY.');
   logger.info(`This computer is not connected to ${BRAND} yet. Connect it first.`);
   const linked = await deviceLogin(cfg.server, { name: hostname(), onCode: (code) => announceLoginCode(code, flags, cfg.server) });
   if (!linked) throw new Error('No host key. Run: sublera login, or pass --key <key>');
@@ -195,7 +195,7 @@ export async function cmdLogin(flags: GlobalFlags, logger: Logger): Promise<numb
   const existing = await readConfigFile();
   const server = serverFor(flags, existing?.server);
   let token = (flags.token || flags.positionals[0] || '').trim();
-  if (!token && flags.nonInteractive) throw new UsageError('Non-interactive login requires SUBLET_KEY or --key. No browser login was started.');
+  if (!token && flags.nonInteractive) throw new UsageError('Non-interactive login requires SUBLERA_KEY or --key. No browser login was started.');
   if (!token) {
     const linked = await deviceLogin(server, { name: hostname(), onCode: (code) => announceLoginCode(code, flags, server) });
     token = linked?.token ?? (await promptToken()).trim();
@@ -416,7 +416,7 @@ export async function cmdStart(flags: GlobalFlags, logger: Logger): Promise<numb
     requireChecksum: flags.requireChecksum,
     drainTimeoutMs: flags.drainTimeoutMs,
   });
-  return await runAgent(agent, logger, requestId);
+  return await runAgent(agent, logger, requestId, cfg);
 }
 
 const HOST_USAGE = 'Usage: sublera host <model-id|huggingface-gguf-url|path.gguf> --price 0.25 --price-hour 0.5\nRun sublera host --list to see the model ids, or sublera host in a terminal to pick from a list.';
@@ -487,7 +487,7 @@ export async function cmdHost(flags: GlobalFlags, logger: Logger): Promise<numbe
 type RejectedEvent = { requestId: string; reason: string; wasActive: boolean };
 
 /** With a target request (`sublera start <code>`), the agent exits when that request ends. */
-async function runAgent(agent: Agent, logger: Logger, target: string | null = null): Promise<number> {
+async function runAgent(agent: Agent, logger: Logger, target: string | null = null, cfg: AgentConfig | null = null): Promise<number> {
   let stopping = false;
   let exitCode = 0;
   let served = false;
@@ -530,10 +530,40 @@ async function runAgent(agent: Agent, logger: Logger, target: string | null = nu
       rejectedTarget = true;
       exitWhenIdle();
     });
+    // `start <code>` on a review-mode request only sends an offer; the server says nothing more if the renter declines it.
+    let offerSeen = false;
+    let offerPollAt = Date.now() + OFFER_POLL_MS;
+    let offerPolling = false;
+    const pollOffer = async () => {
+      if (!cfg || offerPolling || served || targetDone || stopping || agent.booking(target)) return;
+      offerPolling = true;
+      try {
+        const board = await loadRequests(cfg, logger);
+        const row = board.find((request) => request.id === target);
+        if (row?.candidateStatus === 'interested') offerSeen = true;
+        else if (offerSeen && (!row || row.candidateStatus === 'declined' || row.candidateStatus === 'withdrawn')) {
+          const ended = await offerEndedReason(cfg, target, logger);
+          if (ended && !served && !targetDone && !agent.booking(target)) {
+            logger.error(`Cannot serve ${target}: ${ended}`);
+            targetDone = true;
+            rejectedTarget = true;
+            exitWhenIdle();
+          }
+        }
+      } catch {
+        // A failed poll says nothing about the offer; the next one asks again.
+      } finally {
+        offerPolling = false;
+      }
+    };
     watcher = setInterval(() => {
       const booking = agent.booking(target);
       if (booking?.timerEndsAt) served = true;
       if (served && (!booking || Date.now() > (booking.timerEndsAt ?? 0) + 3_000)) targetDone = true;
+      if (Date.now() >= offerPollAt) {
+        offerPollAt = Date.now() + OFFER_POLL_MS;
+        void pollOffer();
+      }
       exitWhenIdle();
     }, 1_000);
   }
@@ -616,7 +646,7 @@ export async function cmdJobs(flags: GlobalFlags, logger: Logger): Promise<numbe
     output.write(`${JSON.stringify(requests, null, 2)}\n`);
     return 0;
   }
-  if (!flags.json) printRequests(requests, gpu.primary);
+  if (!flags.json) printRequests(requests, gpu.primary, cfg.server);
   if (flags.claim) {
     const target = requests.find((row) => row.id === flags.claim);
     if (target?.needsMb != null && gpu.primary) {
@@ -727,6 +757,7 @@ async function serveClaim(cfg: AgentConfig, requestId: string, flags: GlobalFlag
     let targetDone = false;
     let waitingNoted = false;
     let lastNotice = Date.now();
+    let lastOfferPoll = Date.now();
     while (!finished) {
       const booking = agent.booking(requestId);
       if (booking?.timerEndsAt) {
@@ -739,6 +770,14 @@ async function serveClaim(cfg: AgentConfig, requestId: string, flags: GlobalFlag
         lastNotice = Date.now();
       }
       if (rejected) targetDone = true;
+      if (!sawJob && !rejected && !targetDone && claim.status === 'interested' && Date.now() - lastOfferPoll >= OFFER_POLL_MS) {
+        lastOfferPoll = Date.now();
+        const ended = await offerEndedReason(cfg, requestId, logger).catch(() => null);
+        if (ended && !agent.booking(requestId)) {
+          rejected = { requestId, reason: ended, wasActive: false };
+          targetDone = true;
+        }
+      }
       // Exit only when this request is over and no other booking still uses this GPU.
       if (targetDone) {
         if (!agent.servingOthers(requestId)) break;
@@ -777,10 +816,10 @@ async function loadRequests(cfg: AgentConfig, logger: Logger): Promise<AgentRequ
   }
 }
 
-function printRequests(requests: AgentRequest[], gpu: GpuStats | null): void {
+function printRequests(requests: AgentRequest[], gpu: GpuStats | null, server: string): void {
   output.write(`\nOpen buyer requests (${requests.length})\n`);
   if (!requests.length) {
-    output.write('  None. Post one at /board/new.\n');
+    output.write(`  None. Renters post requests on the Market page: ${server}/market\n`);
     return;
   }
   for (const [index, request] of requests.entries()) {
@@ -795,6 +834,25 @@ function printRequests(requests: AgentRequest[], gpu: GpuStats | null): void {
     const prefs = `${request.requireDownloaded ? '  [downloaded required]' : ''}${request.hostSelection === 'review' ? '  [host review]' : ''}${request.candidateStatus === 'interested' ? '  [offer sent]' : ''}`;
     output.write(`    id ${request.id}  ${request.status}${request.fit ? `  ${request.fit}` : ''}${stateTag}${prefs}\n`);
   }
+}
+
+/** How often a terminal waiting for the renter's review asks the server whether its offer is still open. */
+const OFFER_POLL_MS = 5_000;
+
+/**
+ * Why this host's offer on a review-mode request is over, or null while the renter can still accept it.
+ * Servers before the decline notice only record the decline, so the terminal has to ask.
+ */
+async function offerEndedReason(cfg: AgentConfig, requestId: string, logger: Logger): Promise<string | null> {
+  const me = await fetchJson<AgentMe>(apiUrl(cfg.server, '/api/agent/me'), { token: cfg.token, timeoutMs: 10_000 });
+  if (activeRequestsOf(me).some((row) => row.id === requestId)) return null;
+  const row = (await loadRequests(cfg, logger)).find((request) => request.id === requestId);
+  if (row?.candidateStatus === 'declined') return 'The renter declined this offer.';
+  if (row?.candidateStatus === 'withdrawn') return 'This offer was withdrawn.';
+  if (row) return null;
+  // The renter may have accepted between the two calls above; then the request is a booking now.
+  const again = await fetchJson<AgentMe>(apiUrl(cfg.server, '/api/agent/me'), { token: cfg.token, timeoutMs: 10_000 });
+  return activeRequestsOf(again).some((active) => active.id === requestId) ? null : 'The request is no longer open.';
 }
 
 async function claimRequest(cfg: AgentConfig, requestId: string, quiet = false): Promise<{ claimId?: string; status?: string }> {

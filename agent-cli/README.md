@@ -40,7 +40,7 @@ Postgres/SQLite ledger, wallet, reliability, request board
 
 ## Quick start
 
-You need Node.js 20.18.1 or newer (the LTS version from nodejs.org).
+You need Node.js 22 or newer (the LTS version from nodejs.org).
 From a local checkout on the GPU machine, run:
 
 ```bash

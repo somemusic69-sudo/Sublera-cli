@@ -40,7 +40,7 @@ type Kind = 'string' | 'number' | 'integer' | 'boolean' | 'level';
 /** One row per setting: its agent.json key, environment variable, and type. */
 export const SETTINGS_SPEC: ReadonlyArray<{ key: keyof Settings; env: string; kind: Kind; secret?: boolean; help: string }> = [
   { key: 'server', env: 'SUBLET_SERVER', kind: 'string', help: 'Central server URL' },
-  { key: 'token', env: 'SUBLET_KEY', kind: 'string', secret: true, help: 'Host key (sh_...); prefer sublet login' },
+  { key: 'token', env: 'SUBLET_KEY', kind: 'string', secret: true, help: 'Host key (sh_...); prefer sublera login' },
   { key: 'wsPath', env: 'SUBLET_WS_PATH', kind: 'string', help: 'Tunnel path' },
   { key: 'context', env: 'SUBLET_CTX', kind: 'integer', help: 'Context window per slot' },
   { key: 'slots', env: 'SUBLET_SLOTS', kind: 'integer', help: 'Parallel slots for public mode' },

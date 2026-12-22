@@ -62,7 +62,7 @@ export function normalizeServer(raw: string, env: NodeJS.ProcessEnv = process.en
   if (url.protocol === 'http:' && !isLoopbackHost(url.hostname) && brandEnv(env, 'SUBLET_ALLOW_HTTP') !== '1') {
     throw new Error('Server must use https:// (the host key would be sent unencrypted). For a test server on a trusted network, set SUBLERA_ALLOW_HTTP=1');
   }
-  if (url.username || url.password) throw new Error('Server URL must not contain credentials; use --key or SUBLET_KEY');
+  if (url.username || url.password) throw new Error('Server URL must not contain credentials; use --key or SUBLERA_KEY');
   if (url.search || url.hash) throw new Error('Server URL must not contain a query or fragment');
   const path = url.pathname.replace(/\/+$/, '');
   return `${url.origin}${path === '/' ? '' : path}`;

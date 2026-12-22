@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            node: 20.18.1
+            node: 22
           - os: ubuntu-latest
             node: 22
           - os: windows-latest

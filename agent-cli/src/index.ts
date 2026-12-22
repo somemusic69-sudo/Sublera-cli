@@ -203,7 +203,10 @@ async function main(): Promise<number> {
     switch (command) {
       case 'health': {
         if (flags.positionals.length > 1 || (flags.positionals[0] && !['live', 'ready'].includes(flags.positionals[0]))) throw new UsageError('Usage: sublera health [live|ready] [--json]');
-        const health = await readHealth();
+        const health = await readHealth().catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('The agent is not running on this computer. Start it with: sublera start');
+          throw error;
+        });
         process.stdout.write(`${JSON.stringify(health)}\n`);
         return (flags.positionals[0] === 'live' ? health.live : health.ready) ? EXIT.OK : EXIT.ERROR;
       }

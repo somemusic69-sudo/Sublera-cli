@@ -1,6 +1,6 @@
 {
   "name": "sublera-cli",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Sublera GPU host terminal agent: run llama.cpp, serve metered tokens, and survive overnight bookings.",
   "author": "Sublera contributors",
   "homepage": "https://github.com/somemusic69-sudo/Sublera-cli#readme",
@@ -31,7 +31,7 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "node": ">=20.18.1"
+    "node": ">=22.0.0"
   },
   "keywords": [
     "sublera",
@@ -55,7 +55,7 @@
   },
   "dependencies": {
     "adm-zip": "^0.6.1",
-    "tar": "^7.4.3",
+    "tar": "^8.0.4",
     "undici": "^7.30.2",
     "ws": "^8.18.0"
   },
