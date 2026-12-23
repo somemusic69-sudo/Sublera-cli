@@ -12,7 +12,7 @@ import { checkModelUrl, estimateVramMb, inspectHuggingFace, parseHfUrl, paramBFr
 import { LlamaRunner } from './engine/llamaRunner.js';
 import { ExternalRunner } from './engine/externalRunner.js';
 import { compareFingerprints, probeEngine, type EngineFingerprint } from './engine/selfCheck.js';
-import { simulateChat, streamChat } from './network/streamProxy.js';
+import { simulateChat, streamChat, type ChunkExtra, type ProxyJob } from './network/streamProxy.js';
 import { TunnelClient } from './network/tunnelClient.js';
 import { TerminalDashboard, initialState, type DashboardJob, type DashboardState, type DashboardStatus } from './ui/terminalDashboard.js';
 import { activeRequestsOf, finiteNumber, isRequestId, validTime, type AgentMe, type BookingFrame, type CachedModelInfo, type ChatMessage, type EngineReport, type HeartbeatPayload, type HelloPayload, type LoadJob, type ServerMessage, type TokenPosition } from './types.js';
@@ -1530,50 +1530,56 @@ export class Agent extends EventEmitter {
       controller.signal.throwIfAborted();
       if (this.stopped) return;
       this.syncDashboard({ status: 'working', wakeLock: this.sleepGuard.status().active, message: null });
-      const onChunk = (text: string, positions: TokenPosition[]) => {
+      const onChunk = (text: string, positions: TokenPosition[], extra?: ChunkExtra) => {
         if (this.stopped || controller.signal.aborted) return;
         if (active.firstTokenAt == null) active.firstTokenAt = Date.now();
-        active.text += text;
+        active.text += text || extra?.reasoning || '';
         active.chunks++;
-        const frame = positions.length ? { type: 'chunk', jobId, text, lp: positions } : { type: 'chunk', jobId, text };
+        const frame: Record<string, unknown> = {
+          type: 'chunk',
+          jobId,
+          ...(text ? { text } : {}),
+          ...(extra?.reasoning ? { r: extra.reasoning } : {}),
+          ...(extra?.toolCalls?.length ? { tc: extra.toolCalls } : {}),
+          ...(positions.length ? { lp: positions } : {}),
+        };
         // A chunk lost to a tunnel drop would leave a hole in the buyer's text, so stop the job instead.
         if (!this.tunnel?.send(frame)) controller.abort(new Error('Tunnel dropped during the stream'));
       };
+      const proxyJob = (model: string): ProxyJob => ({
+        jobId,
+        messages: message.messages as ChatMessage[],
+        maxTokens: Number(message.maxTokens || 4096),
+        temperature: Number(message.temperature ?? 0.7),
+        model,
+        ...(Array.isArray(message.tools) && message.tools.length ? { tools: message.tools } : {}),
+        ...(message.toolChoice !== undefined ? { toolChoice: message.toolChoice } : {}),
+        ...(typeof message.parallelToolCalls === 'boolean' ? { parallelToolCalls: message.parallelToolCalls } : {}),
+        ...(message.responseFormat !== undefined ? { responseFormat: message.responseFormat } : {}),
+        ...(message.stop !== undefined ? { stop: message.stop as string | string[] } : {}),
+        ...(typeof message.topP === 'number' ? { topP: message.topP } : {}),
+        ...(typeof message.presencePenalty === 'number' ? { presencePenalty: message.presencePenalty } : {}),
+        ...(typeof message.frequencyPenalty === 'number' ? { frequencyPenalty: message.frequencyPenalty } : {}),
+        ...(typeof message.seed === 'number' ? { seed: message.seed } : {}),
+        ...(typeof message.reasoningEffort === 'string' ? { reasoningEffort: message.reasoningEffort } : {}),
+      });
       let result;
       if (this.options.simulation) {
-        result = await simulateChat({
-          jobId,
-          messages: message.messages as ChatMessage[],
-          maxTokens: Number(message.maxTokens || 256),
-          temperature: Number(message.temperature ?? 0.7),
-          model: this.model?.modelId || 'sublera-simulator',
-        }, {
+        result = await simulateChat(proxyJob(this.model?.modelId || 'sublera-simulator'), {
           signal: controller.signal,
           tokPerSec: this.options.tokPerSec || 24,
           onChunk,
         });
       } else if (this.external) {
         if (this.external.status !== 'ready') throw new Error('Upstream inference server is not ready');
-        result = await streamChat(this.external.url, {
-          jobId,
-          messages: message.messages as ChatMessage[],
-          maxTokens: Number(message.maxTokens || 256),
-          temperature: Number(message.temperature ?? 0.7),
-          model: this.external.info?.modelId || this.model?.modelId || 'local',
-        }, {
+        result = await streamChat(this.external.url, proxyJob(this.external.info?.modelId || this.model?.modelId || 'local'), {
           signal: controller.signal,
           apiKey: this.external.apiKey,
           onChunk,
         });
       } else {
         if (!this.runner) throw new Error('No model is loaded on this host');
-        result = await streamChat(this.runner.url, {
-          jobId,
-          messages: message.messages as ChatMessage[],
-          maxTokens: Number(message.maxTokens || 256),
-          temperature: Number(message.temperature ?? 0.7),
-          model: this.model?.modelId || 'local',
-        }, {
+        result = await streamChat(this.runner.url, proxyJob(this.model?.modelId || 'local'), {
           signal: controller.signal,
           onChunk,
         });

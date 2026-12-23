@@ -121,7 +121,7 @@ test('ExternalRunner connects with Bearer auth, reads /props + /v1/models, and s
   }
 });
 
-test('streamChat forwards delta.reasoning_content wrapped in <think> tags for thinking models', async () => {
+test('streamChat forwards native reasoning_content, tool_calls, and agent parameters', async () => {
   const mkResponse = (events: string[]) => new Response(
     new ReadableStream({
       start(controller) {
@@ -133,38 +133,45 @@ test('streamChat forwards delta.reasoning_content wrapped in <think> tags for th
     { status: 200, headers: { 'content-type': 'text/event-stream' } },
   );
 
-  // Case 1: reasoning_content followed by content
-  const chunks1: string[] = [];
+  // Case 1: reasoning_content + content + tool_calls + forwarded OpenAI parameters
+  let sentBody: Record<string, unknown> = {};
+  const texts: string[] = [];
+  const reasonings: string[] = [];
+  const toolCalls: unknown[] = [];
   const res1 = await streamChat('http://127.0.0.1:8080', {
-    jobId: 'think1', messages: [{ role: 'user', content: '2+2' }], maxTokens: 32, temperature: 0.2,
+    jobId: 'agent1',
+    messages: [{ role: 'user', content: 'Check headers' }],
+    maxTokens: 16384,
+    temperature: 0.2,
+    tools: [{ type: 'function', function: { name: 'http_head', parameters: { type: 'object' } } }],
+    toolChoice: 'auto',
+    reasoningEffort: 'low',
   }, {
-    fetchImpl: async () => mkResponse([
-      JSON.stringify({ choices: [{ delta: { reasoning_content: 'Adding 2 and 2' }, logprobs: { content: [{ token: 'Adding', logprob: -0.2, top_logprobs: [{ token: 'Adding', logprob: -0.2 }] }] } }] }),
-      JSON.stringify({ choices: [{ delta: { reasoning_content: ' gives 4.' } }] }),
-      JSON.stringify({ choices: [{ delta: { content: '4' } }] }),
-      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 8, total_tokens: 12 } }),
-      '[DONE]',
-    ]),
-    onChunk: (t) => chunks1.push(t),
+    fetchImpl: async (_url, init) => {
+      sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return mkResponse([
+        JSON.stringify({ choices: [{ delta: { reasoning_content: 'Need to inspect headers.' }, logprobs: { content: [{ token: 'Need', logprob: -0.2, top_logprobs: [{ token: 'Need', logprob: -0.2 }] }] } }] }),
+        JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'http_head', arguments: '{"url":' } }] } }] }),
+        JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"https://sublera.com"}' } }] } }] }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 20, completion_tokens: 18, total_tokens: 38 } }),
+        '[DONE]',
+      ]);
+    },
+    onChunk: (t, _lp, extra) => {
+      if (t) texts.push(t);
+      if (extra?.reasoning) reasonings.push(extra.reasoning);
+      if (extra?.toolCalls?.length) toolCalls.push(...extra.toolCalls);
+    },
   });
-  assert.equal(res1.text, '<think>\nAdding 2 and 2 gives 4.\n</think>\n\n4');
-  assert.equal(chunks1.join(''), '<think>\nAdding 2 and 2 gives 4.\n</think>\n\n4');
-
-  // Case 2: max_tokens hit during thinking (reasoning_content only, like a 96-token benchmark)
-  const chunks2: string[] = [];
-  const res2 = await streamChat('http://127.0.0.1:8080', {
-    jobId: 'think2', messages: [{ role: 'user', content: 'bench' }], maxTokens: 96, temperature: 0.7,
-  }, {
-    fetchImpl: async () => mkResponse([
-      JSON.stringify({ choices: [{ delta: { reasoning_content: 'Step 1...' } }] }),
-      JSON.stringify({ choices: [{ delta: { reasoning_content: ' Step 2...' } }] }),
-      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 96, total_tokens: 106 } }),
-      '[DONE]',
-    ]),
-    onChunk: (t) => chunks2.push(t),
-  });
-  assert.equal(res2.text, '<think>\nStep 1... Step 2...\n</think>');
-  assert.ok(chunks2.length >= 2);
+  assert.equal(sentBody.max_tokens, 16384);
+  assert.equal(sentBody.reasoning_effort, 'low');
+  assert.equal(sentBody.tool_choice, 'auto');
+  assert.ok(Array.isArray(sentBody.tools) && sentBody.tools.length === 1);
+  assert.equal(res1.finishReason, 'tool_calls');
+  assert.equal(res1.reasoning, 'Need to inspect headers.');
+  assert.equal(reasonings.join(''), 'Need to inspect headers.');
+  assert.equal(texts.join(''), '');
+  assert.equal(toolCalls.length, 2);
 });
 
 test('ExternalRunner surfaces stderr output when wrapped server exits during startup', async () => {

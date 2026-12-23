@@ -1,4 +1,4 @@
-import type { ChatMessage, TokenPosition } from '../types.js';
+import type { ChatMessage, TokenPosition, ToolCall } from '../types.js';
 
 /**
  * Token probabilities go out with the first positions of every job, so the server can check the model behind any job
@@ -14,10 +14,20 @@ export type ProxyJob = {
   temperature: number;
   model?: string;
   seed?: number;
+  tools?: unknown[];
+  toolChoice?: unknown;
+  parallelToolCalls?: boolean;
+  responseFormat?: unknown;
+  stop?: string | string[];
+  topP?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  reasoningEffort?: string;
 };
 
 export type StreamResult = {
   text: string;
+  reasoning?: string;
   finishReason: string;
   promptTokens: number;
   completionTokens: number;
@@ -26,8 +36,13 @@ export type StreamResult = {
   tokPerSec: number | null;
 };
 
+export type ChunkExtra = {
+  reasoning?: string;
+  toolCalls?: ToolCall[];
+};
+
 /** `positions` holds the probabilities of the tokens in this chunk, for the first PROBED_POSITIONS tokens only. */
-export type ChunkHandler = (text: string, positions: TokenPosition[]) => void;
+export type ChunkHandler = (text: string, positions: TokenPosition[], extra?: ChunkExtra) => void;
 
 export type StreamOptions = {
   signal?: AbortSignal;
@@ -111,34 +126,46 @@ function toPosition(entry: LogprobEntry): TokenPosition | null {
   return { t: entry.token, l, top };
 }
 
+function readDeltaToolCalls(value: unknown): ToolCall[] {
+  if (!Array.isArray(value)) return [];
+  const out: ToolCall[] = [];
+  for (const item of value.slice(0, 64)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const raw = item as Record<string, unknown>;
+    const tc: ToolCall = {};
+    if (typeof raw.index === 'number' && Number.isInteger(raw.index) && raw.index >= 0) tc.index = raw.index;
+    if (typeof raw.id === 'string' && raw.id) tc.id = raw.id;
+    if (raw.type === 'function') tc.type = 'function';
+    if (raw.function && typeof raw.function === 'object' && !Array.isArray(raw.function)) {
+      const fn = raw.function as Record<string, unknown>;
+      const f: { name?: string; arguments?: string } = {};
+      if (typeof fn.name === 'string' && fn.name.length) f.name = fn.name;
+      if (typeof fn.arguments === 'string') f.arguments = fn.arguments;
+      if (f.name !== undefined || f.arguments !== undefined) tc.function = f;
+    }
+    if (tc.id || tc.function || tc.index != null) out.push(tc);
+  }
+  return out;
+}
+
 export async function streamChat(llamaUrl: string, job: ProxyJob, options: StreamOptions = {}): Promise<StreamResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error('Generation timed out')), options.timeoutMs ?? 10 * 60_000);
+  const timeout = setTimeout(() => controller.abort(new Error('Generation timed out')), options.timeoutMs ?? 30 * 60_000);
   const onAbort = () => controller.abort(options.signal?.reason);
   options.signal?.addEventListener('abort', onAbort);
   if (options.signal?.aborted) onAbort();
   const started = Date.now();
   let firstTokenAt: number | null = null;
   let text = '';
+  let reasoning = '';
   let finishReason = 'stop';
   let usage: StreamResult['usage'] = null;
   let chunkCount = 0;
   let probed = 0;
   let pending: TokenPosition[] = [];
-  let inReasoning = false;
   let completed = false;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-
-  const emitPiece = (piece: string) => {
-    if (!piece) return;
-    if (text.length + piece.length > 16 * 1024 * 1024) throw new Error('llama-server output exceeds limit');
-    if (firstTokenAt == null) firstTokenAt = Date.now();
-    text += piece;
-    chunkCount++;
-    options.onChunk?.(piece, pending);
-    pending = [];
-  };
 
   try {
     controller.signal.throwIfAborted();
@@ -157,6 +184,15 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
         logprobs: true,
         top_logprobs: TOP_ALTERNATIVES,
         ...(job.seed != null ? { seed: job.seed } : {}),
+        ...(job.tools?.length ? { tools: job.tools } : {}),
+        ...(job.toolChoice !== undefined ? { tool_choice: job.toolChoice } : {}),
+        ...(job.parallelToolCalls !== undefined ? { parallel_tool_calls: job.parallelToolCalls } : {}),
+        ...(job.responseFormat !== undefined ? { response_format: job.responseFormat } : {}),
+        ...(job.stop !== undefined ? { stop: job.stop } : {}),
+        ...(job.topP !== undefined ? { top_p: job.topP } : {}),
+        ...(job.presencePenalty !== undefined ? { presence_penalty: job.presencePenalty } : {}),
+        ...(job.frequencyPenalty !== undefined ? { frequency_penalty: job.frequencyPenalty } : {}),
+        ...(job.reasoningEffort !== undefined ? { reasoning_effort: job.reasoningEffort } : {}),
       }),
       signal: controller.signal,
     });
@@ -169,14 +205,7 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
     const decoder = new TextDecoder();
     const consume = (event: string) => {
         if (completed) return;
-        if (event === '[DONE]') {
-          if (inReasoning) {
-            inReasoning = false;
-            emitPiece('\n</think>');
-          }
-          completed = true;
-          return;
-        }
+        if (event === '[DONE]') { completed = true; return; }
         let json: Record<string, unknown>;
         try {
           json = JSON.parse(event) as Record<string, unknown>;
@@ -210,23 +239,20 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
             pending.push(position);
             probed++;
           }
-          const reasoning = deltaContent(delta.reasoning_content ?? delta.reasoning);
-          const content = deltaContent(delta.content);
-          if (reasoning) {
-            if (!inReasoning) {
-              inReasoning = true;
-              emitPiece(`<think>\n${reasoning}`);
-            } else {
-              emitPiece(reasoning);
-            }
-          }
-          if (content) {
-            if (inReasoning) {
-              inReasoning = false;
-              emitPiece(`\n</think>\n\n${content}`);
-            } else {
-              emitPiece(content);
-            }
+          const rPiece = deltaContent(delta.reasoning_content ?? delta.reasoning);
+          const piece = deltaContent(delta.content);
+          const toolCalls = readDeltaToolCalls(delta.tool_calls);
+          if (piece || rPiece || toolCalls.length) {
+            if (text.length + reasoning.length + piece.length + rPiece.length > 32 * 1024 * 1024) throw new Error('llama-server output exceeds limit');
+            if (firstTokenAt == null) firstTokenAt = Date.now();
+            if (piece) text += piece;
+            if (rPiece) reasoning += rPiece;
+            chunkCount++;
+            const extra: ChunkExtra | undefined = rPiece || toolCalls.length
+              ? { ...(rPiece ? { reasoning: rPiece } : {}), ...(toolCalls.length ? { toolCalls } : {}) }
+              : undefined;
+            options.onChunk?.(piece, pending, extra);
+            pending = [];
           }
           if (typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
         }
@@ -249,6 +275,7 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
     const completion = finalUsage?.completion_tokens ?? chunkCount;
     return {
       text,
+      ...(reasoning ? { reasoning } : {}),
       finishReason,
       promptTokens: finalUsage?.prompt_tokens ?? 0,
       completionTokens: completion,

@@ -6,6 +6,16 @@ names, flags, `SUBLET_*` variables, `agent.json` keys, exit codes, the
 `--json` output of `doctor` and `config` (versioned by `schemaVersion`), and
 the files under `~/.sublet`. A change to any of these needs a major version.
 
+## [1.8.0] - 2026-12-23
+
+### Added
+- Native OpenAI agent & thinking-model pass-through: forwards `tools`, `tool_choice`, `parallel_tool_calls`,
+  `response_format`, `stop`, `top_p`, `presence_penalty`, `frequency_penalty`, `seed`, `reasoning_effort`,
+  and `tool`/`assistant` tool-call message fields to `llama-server` / `vLLM` / `SGLang`.
+- Streams native `reasoning_content` (`r`) and `tool_calls` (`tc`) channels separately over the tunnel
+  (paired with Sublera server support for 128k output tokens and 600k-token prompts).
+- Raised inference stream timeout to 30 minutes and output buffer cap to 32 MB for long reasoning/coding runs.
+
 ## [1.7.1] - 2026-12-23
 
 ### Fixed

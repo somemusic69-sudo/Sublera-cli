@@ -1,9 +1,18 @@
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 
+export type ToolCall = {
+  index?: number;
+  id?: string;
+  type?: 'function';
+  function?: { name?: string; arguments?: string };
+};
+
 export type ChatMessage = {
   role: ChatRole;
-  content: string;
+  content: string | null;
   name?: string;
+  tool_call_id?: string;
+  tool_calls?: ToolCall[];
 };
 
 export type WorkerJob = {
@@ -13,6 +22,16 @@ export type WorkerJob = {
   maxTokens: number;
   temperature: number;
   model?: string;
+  tools?: unknown[];
+  toolChoice?: unknown;
+  parallelToolCalls?: boolean;
+  responseFormat?: unknown;
+  stop?: string | string[];
+  topP?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  seed?: number;
+  reasoningEffort?: string;
 };
 
 /** One generated token with its log probability and the top alternatives, as llama-server reports them. */
