@@ -34,6 +34,7 @@ export type StreamOptions = {
   onChunk?: ChunkHandler;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  apiKey?: string | null;
 };
 
 export class SseParser {
@@ -130,9 +131,11 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
 
   try {
     controller.signal.throwIfAborted();
+    const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'text/event-stream' };
+    if (options.apiKey?.trim()) headers.authorization = `Bearer ${options.apiKey.trim()}`;
     const response = await fetchImpl(`${llamaUrl.replace(/\/+$/, '')}/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      headers,
       body: JSON.stringify({
         model: job.model || 'local',
         messages: job.messages,

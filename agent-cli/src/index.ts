@@ -12,6 +12,7 @@ import { readHealth } from './health.js';
 import { storageAction, storageReport } from './storageCommand.js';
 import {
   cmdConfig,
+  cmdConnect,
   cmdDoctor,
   cmdHost,
   cmdJobs,
@@ -19,6 +20,7 @@ import {
   cmdLogout,
   cmdStart,
   cmdStatus,
+  cmdWrap,
   globalHelp,
   type GlobalFlags,
 } from './commands.js';
@@ -50,6 +52,11 @@ const VALUE_FLAGS: Record<string, keyof GlobalFlags> = {
   '--token': 'token',
   '--ws-path': 'wsPath',
   '--model': 'model',
+  '--model-file': 'modelFile',
+  '--model-name': 'modelName',
+  '--upstream-key': 'upstreamKey',
+  '--api-key': 'upstreamKey',
+  '--upstream': 'upstreamUrl',
   '--ctx': 'context',
   '--slots': 'slots',
   '--price': 'price',
@@ -141,7 +148,7 @@ export function parseArgv(argv: string[]): Parsed {
 }
 
 /** Commands that run for hours keep a rotating log file by default; quick commands only when asked. */
-const LONG_RUNNING = new Set(['start', 'host', 'jobs']);
+const LONG_RUNNING = new Set(['start', 'host', 'connect', 'wrap', 'jobs']);
 
 function logFileFor(command: string, flags: GlobalFlags): LogFile | null {
   const setting = flags.logFile?.trim();
@@ -150,7 +157,7 @@ function logFileFor(command: string, flags: GlobalFlags): LogFile | null {
   return new LogFile({ path: setting || join(logsDir(), 'agent.log') });
 }
 
-const COMMANDS = new Set(['login', 'doctor', 'start', 'host', 'jobs', 'status', 'logout', 'config', 'health', 'storage']);
+const COMMANDS = new Set(['login', 'doctor', 'start', 'host', 'connect', 'wrap', 'jobs', 'status', 'logout', 'config', 'health', 'storage']);
 
 function reportError(error: unknown, json: boolean, code: number): void {
   const message = redactSecrets(error instanceof Error ? error.message : String(error));
@@ -220,6 +227,8 @@ async function main(): Promise<number> {
       case 'doctor': return await cmdDoctor(flags, logger);
       case 'start': return await cmdStart(flags, logger);
       case 'host': return await cmdHost(flags, logger);
+      case 'connect': return await cmdConnect(flags, logger);
+      case 'wrap': return await cmdWrap(flags, logger);
       case 'jobs': return await cmdJobs(flags, logger);
       case 'status': return await cmdStatus(flags, logger);
       case 'logout': return await cmdLogout(flags, logger);

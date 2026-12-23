@@ -10,6 +10,7 @@ import { CPU_ON_GPU_HELP, cpuEngineOnGpuHost, ensureLlamaServer, type EnsureResu
 import { downloadModel, listCachedModels, verifyModelFile, type LoadedModel } from './engine/modelManager.js';
 import { checkModelUrl, estimateVramMb, inspectHuggingFace, parseHfUrl, paramBFromName, quantFromName, type InspectedModel } from './engine/gguf.js';
 import { LlamaRunner } from './engine/llamaRunner.js';
+import { ExternalRunner } from './engine/externalRunner.js';
 import { compareFingerprints, probeEngine, type EngineFingerprint } from './engine/selfCheck.js';
 import { simulateChat, streamChat } from './network/streamProxy.js';
 import { TunnelClient } from './network/tunnelClient.js';
@@ -51,6 +52,15 @@ export type AgentOptions = {
   dashboard?: boolean;
   /** Unit tests only: run this program as the engine instead of an installed llama-server. */
   engine?: { binaryPath: string; baseArgs?: string[]; env?: NodeJS.ProcessEnv };
+  /** BYOE mode (`connect` / `wrap`): bridge to a host-managed OpenAI-compatible inference server. */
+  upstream?: {
+    url: string;
+    apiKey?: string | null;
+    modelFile?: string | null;
+    modelName?: string | null;
+    wrapCommand?: string[] | null;
+    boundWildcard?: boolean;
+  };
 };
 
 type AgentModel = {
@@ -182,6 +192,7 @@ export class Agent extends EventEmitter {
   private readonly dashboard: TerminalDashboard;
   private tunnel: TunnelClient | null = null;
   private runner: LlamaRunner | null = null;
+  private external: ExternalRunner | null = null;
   private install: LlamaInstall | null = null;
   private runnerModelPath: string | null = null;
   private runnerContext: number | null = null;
@@ -334,11 +345,11 @@ export class Agent extends EventEmitter {
 
   get health(): AgentHealth {
     const connected = this.online && this.tunnel?.connected === true;
-    const engine = this.options.simulation ? 'simulation' : this.runner?.status || 'not-loaded';
+    const engine = this.options.simulation ? 'simulation' : (this.external?.status ?? this.runner?.status) || 'not-loaded';
     return {
       schemaVersion: 1, agentVersion: VERSION, pid: process.pid, updatedAt: Date.now(),
       live: !this.stopped, ready: Boolean(connected && !this.stopped && !this.draining && !this.loadingModel
-        && (this.options.simulation || this.runner?.status === 'ready')),
+        && (this.options.simulation || this.external?.status === 'ready' || this.runner?.status === 'ready')),
       draining: this.draining, simulation: this.options.simulation,
       tunnel: this.tunnel?.state || 'closed', engine, activeJobs: this.activeJobs.size, loading: this.loadingModel,
     };
@@ -785,8 +796,14 @@ export class Agent extends EventEmitter {
     }
     this.updateGpuDashboard();
     this.cachedModels = await listCachedModels();
-    const restored = await this.restorePersistedBooking();
-    if (!restored && this.options.model && !this.stopped) {
+    const restored = this.options.upstream ? false : await this.restorePersistedBooking();
+    if (this.options.upstream && !this.stopped) {
+      try {
+        await this.prepareUpstreamModel();
+      } catch (error) {
+        if (!this.stopped) throw error;
+      }
+    } else if (!restored && this.options.model && !this.stopped) {
       try {
         await this.prepareStartupModel(this.options.model);
       } catch (error) {
@@ -866,6 +883,79 @@ export class Agent extends EventEmitter {
   private async refreshCachedModels(): Promise<void> {
     this.cachedModels = await listCachedModels();
     this.tunnel?.send({ type: 'models', cachedModels: this.cachedModels });
+  }
+
+  private async prepareUpstreamModel(): Promise<void> {
+    const upstream = this.options.upstream;
+    if (!upstream) return;
+    if (upstream.boundWildcard) {
+      this.logger.warn('Your wrapped server binds 0.0.0.0. Prefer --host 127.0.0.1 when running behind Sublera so the local port stays private.');
+    }
+    const external = new ExternalRunner({
+      url: upstream.url,
+      apiKey: upstream.apiKey,
+      wrapCommand: upstream.wrapCommand,
+      logger: this.logger,
+      onLog: (line) => this.logger.debug(`[upstream] ${line}`),
+    });
+    external.on('fatal', (error: Error) => {
+      this.logger.error('Upstream inference server stopped', { error: error.message });
+      this.fail(error);
+    });
+    this.external = external;
+    const info = await external.start();
+    const slots = Math.max(1, Math.min(16, this.options.slots ?? info.slots ?? 1));
+    const context = Math.max(256, this.options.context ?? info.context ?? 8192);
+    this.runnerContext = context;
+    this.runnerSlotCount = slots;
+
+    const localPath = upstream.modelFile || info.modelPath || null;
+    let verified: LoadedModel | null = null;
+    if (localPath && /\.gguf$/i.test(localPath)) {
+      try {
+        verified = await verifyModelFile(localPath, { context, slots });
+      } catch (error) {
+        this.logger.debug('Could not hash local GGUF file for upstream server', { path: localPath, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const rawName = (upstream.modelName || info.modelId || (localPath ? basename(localPath) : '') || 'custom-model').trim();
+    const file = verified?.file || (localPath ? basename(localPath) : rawName);
+    const label = upstream.modelName?.trim() || verified?.info.name || info.modelId || file.replace(/\.gguf$/i, '');
+    const modelId = label.replace(/\.gguf$/i, '');
+    this.runnerModelPath = verified?.path ?? localPath;
+    this.model = {
+      path: verified?.path ?? localPath,
+      sourceUrl: localPath || upstream.url,
+      file,
+      modelId,
+      label,
+      repo: '',
+      quant: verified?.quant || quantFromName(file) || quantFromName(label) || 'CUSTOM',
+      paramB: verified?.paramB ?? paramBFromName(file) ?? paramBFromName(label),
+      layers: verified?.layers ?? null,
+      contextTrain: verified?.contextTrain ?? context,
+      sha256: verified?.sha256 ?? null,
+      verified: Boolean(verified?.sha256),
+      needsMb: verified?.needsMb ?? null,
+      size: verified?.size ?? 0,
+      architecture: verified?.architecture ?? null,
+    };
+    this.startupJob = {
+      kind: 'public',
+      model: this.model.file,
+      verified: this.model.verified,
+      minTokS: null,
+      guaranteedNanos: 0,
+    };
+    this.logger.info('Connected to custom inference server', {
+      url: external.url,
+      wrapped: external.isWrapped,
+      model: this.model.label,
+      context,
+      slots,
+      sha: this.model.sha256 ? `${this.model.sha256.slice(0, 12)}…` : 'none',
+    });
+    this.syncDashboard({ llamaStatus: external.status });
   }
 
   private async prepareStartupModel(input: string): Promise<void> {
@@ -1047,7 +1137,7 @@ export class Agent extends EventEmitter {
 
   /** Requests are served on the slots llama-server really runs with. */
   private capacity(): number {
-    return this.runner && this.runnerSlotCount ? this.runnerSlotCount : this.runnerSlots();
+    return (this.external || this.runner) && this.runnerSlotCount ? this.runnerSlotCount : this.runnerSlots();
   }
 
   private async ensureRunner(model: AgentModel, context: number, slots = this.runnerSlots(), owner: string | null = null): Promise<void> {
@@ -1196,6 +1286,9 @@ export class Agent extends EventEmitter {
   }
 
   private engineReport(): EngineReport | null {
+    if (this.external) {
+      return { variant: null, build: 'custom', version: null, cuda: null, gpu: null, verified: false };
+    }
     const install = this.install;
     if (this.options.simulation || !install) return null;
     const custom = install.source === 'env' || install.source === 'path';
@@ -1237,12 +1330,12 @@ export class Agent extends EventEmitter {
       hashVerified: Boolean(model?.verified),
       tokPerSec: advertised,
       ttftMs: this.options.simulation ? 300 : (this.lastTtft || 300),
-      priceInUsd: this.options.priceInUsd ?? (this.options.price != null ? Math.max(0.01, this.options.price / 2) : 0.1),
+      priceInUsd: this.options.priceInUsd ?? (this.options.price != null ? (this.options.price <= 0 ? 0 : Math.max(0.01, this.options.price / 2)) : 0.1),
       priceOutUsd: this.priceOutUsd(),
       priceHourUsd: this.priceHourUsd(),
       simulate: this.options.simulation,
       publicMode: Boolean(this.options.publicMode),
-      llamaUp: Boolean(model && (this.options.simulation || this.runner?.status === 'ready')),
+      llamaUp: Boolean(model && (this.options.simulation || this.external?.status === 'ready' || this.runner?.status === 'ready')),
       engine: this.engineReport(),
     };
   }
@@ -1257,7 +1350,7 @@ export class Agent extends EventEmitter {
       type: 'heartbeat',
       tokPerSec: advertised,
       ttftMs: this.options.simulation ? 300 : (this.lastTtft || 300),
-      llamaUp: this.options.simulation || this.runner?.status === 'ready',
+      llamaUp: this.options.simulation || this.external?.status === 'ready' || this.runner?.status === 'ready',
       sha256: this.model?.sha256 || null,
       file: this.model?.file || '',
       layers: this.model?.layers ?? null,
@@ -1459,6 +1552,19 @@ export class Agent extends EventEmitter {
           tokPerSec: this.options.tokPerSec || 24,
           onChunk,
         });
+      } else if (this.external) {
+        if (this.external.status !== 'ready') throw new Error('Upstream inference server is not ready');
+        result = await streamChat(this.external.url, {
+          jobId,
+          messages: message.messages as ChatMessage[],
+          maxTokens: Number(message.maxTokens || 256),
+          temperature: Number(message.temperature ?? 0.7),
+          model: this.external.info?.modelId || this.model?.modelId || 'local',
+        }, {
+          signal: controller.signal,
+          apiKey: this.external.apiKey,
+          onChunk,
+        });
       } else {
         if (!this.runner) throw new Error('No model is loaded on this host');
         result = await streamChat(this.runner.url, {
@@ -1544,6 +1650,31 @@ export class Agent extends EventEmitter {
 
   private async handleLoad(load: LoadJob): Promise<void> {
     const requestId = String(load.requestId || '');
+    if (this.external) {
+      const m = this.model;
+      const reqSha = typeof load.sha256 === 'string' ? load.sha256.trim().toLowerCase() : '';
+      const reqFile = typeof load.file === 'string' ? load.file.split('/').pop()?.toLowerCase() || '' : '';
+      const curFile = m?.file.split('/').pop()?.toLowerCase() || '';
+      const sameModel = Boolean(
+        m && this.external.status === 'ready'
+        && ((reqSha && m.sha256?.toLowerCase() === reqSha) || (!reqSha && reqFile && curFile && reqFile === curFile)),
+      );
+      if (sameModel && m) {
+        const servedContext = this.runnerContext ?? Math.max(Number(load.context || this.options.context || 8192), 2048);
+        this.tunnel?.send({
+          type: 'loaded',
+          requestId,
+          sha256: m.sha256,
+          file: m.file,
+          layers: m.layers,
+          context: servedContext,
+          llamaUp: true,
+        });
+        return;
+      }
+      this.tunnel?.send({ type: 'load_failed', requestId, message: 'Host is connected to a fixed custom inference server and cannot switch models remotely' });
+      return;
+    }
     if (this.stopped || this.draining || this.loadInFlight) {
       this.tunnel?.send({ type: 'load_failed', requestId, message: 'Host is busy; retry after current work completes' });
       return;
@@ -1842,14 +1973,16 @@ export class Agent extends EventEmitter {
         try {
           this.gpu = applyGpuOverride(await this.gpuMonitor.scan(true), this.options.gpuOverride);
           this.updateGpuDashboard();
-          const ownPid = this.runner?.pid;
-          const others = (this.gpu.primary?.processes || []).filter((proc) =>
-            proc.pid !== ownPid && !/llama-server|llama\.exe|server\.exe/i.test(proc.name) && proc.usedMb >= 256,
-          );
-          if (this.activeJobs.size > 0 && others.length) {
-            const note = `Another process is using GPU memory: ${others.map((p) => `${p.name.split(/[\\/]/).pop()} ${p.usedMb}MB`).join(', ')}`;
-            this.logger.warn(note);
-            this.dashboard.update({ message: note });
+          if (!this.external) {
+            const ownPid = this.runner?.pid;
+            const others = (this.gpu.primary?.processes || []).filter((proc) =>
+              proc.pid !== ownPid && !/llama-server|llama\.exe|server\.exe/i.test(proc.name) && proc.usedMb >= 256,
+            );
+            if (this.activeJobs.size > 0 && others.length) {
+              const note = `Another process is using GPU memory: ${others.map((p) => `${p.name.split(/[\\/]/).pop()} ${p.usedMb}MB`).join(', ')}`;
+              this.logger.warn(note);
+              this.dashboard.update({ message: note });
+            }
           }
         } catch {
           /* keep the heartbeat alive even if nvidia-smi hiccups */
@@ -1928,8 +2061,10 @@ export class Agent extends EventEmitter {
       () => this.cleanupKeyboard(),
       () => this.sleepGuard.stop(),
       () => this.tunnel?.stop(),
+      () => this.external?.stop(),
       () => this.runner?.stop(),
       () => {
+        this.external = null;
         this.runner = null;
         this.runnerModelPath = null;
         this.runnerContext = null;

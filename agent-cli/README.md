@@ -116,6 +116,26 @@ For an SSH/mini-datacenter host that wants to see the buyer request board:
 npx sublera-cli jobs
 ```
 
+For power hosts and datacenter rigs running their own tuned inference server
+(`llama-server`, `llama-mtp`, `ik_llama.cpp`, `vLLM`, or `SGLang`), use Bring Your
+Own Engine (BYOE) mode:
+
+```bash
+# Attach to an already-running local OpenAI-compatible server
+npx sublera-cli connect http://127.0.0.1:8080 \
+  --upstream-key "your-local-api-key" \
+  --model-file /path/to/model.gguf \
+  --price 0.15 --price-hour 0
+
+# Or wrap your exact server command directly (flags pass through untouched)
+npx sublera-cli wrap --price 0.15 --price-hour 0 -- \
+  ./build/bin/llama-server -m /path/to/model.gguf -fa on -ctk q4_0 -ctv q4_0 \
+  --host 127.0.0.1 --port 8080 --api-key "your-local-api-key" --jinja
+```
+
+Keep `--host 127.0.0.1` so the local inference port stays private behind Sublera's
+outbound tunnel, and keep OpenAI `logprobs` enabled for verification checks.
+
 `jobs` claims the selected request and, if no agent is already running, starts
 the tunnel/model/download/serve loop in the same terminal until the booking
 ends and no other booking uses the GPU, or you press Ctrl+C.

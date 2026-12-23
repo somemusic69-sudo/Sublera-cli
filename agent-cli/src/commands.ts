@@ -13,6 +13,7 @@ import { sleepGuardAvailable, SleepGuard } from './hardware/sleepGuard.js';
 import { CPU_ON_GPU_HELP, cpuEngineOnGpuHost, ensureLlamaServer, findExistingLlama, probeLlamaServer, variantFor, type LlamaInstall } from './engine/binaryManager.js';
 import { detectEngineHost, engineCandidates, type EngineHost } from './engine/engineHost.js';
 import { inspectHuggingFace, parseHfUrl } from './engine/gguf.js';
+import { normalizeUpstreamUrl, parseWrappedCommand } from './engine/externalRunner.js';
 import { pathExists, readConfigFile, writeConfigFile } from './util/fs.js';
 import { catalogTable, fetchCatalog, findCatalogModel, fitsGpu, hostCommand, parsePriceAnswer, supplyText, type CatalogEntry } from './hostMenu.js';
 import { fetchJson, HttpError, latestPublishedVersion, measureDownloadSpeed } from './util/http.js';
@@ -42,6 +43,10 @@ export type GlobalFlags = {
   help: boolean;
   version: boolean;
   model?: string;
+  modelFile?: string;
+  modelName?: string;
+  upstreamKey?: string;
+  upstreamUrl?: string;
   context?: number;
   slots?: number;
   price?: number;
@@ -480,6 +485,85 @@ export async function cmdHost(flags: GlobalFlags, logger: Logger): Promise<numbe
     once: flags.once,
     requireChecksum: flags.requireChecksum,
     drainTimeoutMs: flags.drainTimeoutMs,
+  });
+  return await runAgent(agent, logger);
+}
+
+/**
+ * `sublera connect <url>`: attach Sublera to an already-running OpenAI-compatible inference server
+ * (custom llama-server, llama-mtp, ik_llama.cpp, vLLM, SGLang) without touching its flags or binary.
+ */
+export async function cmdConnect(flags: GlobalFlags, logger: Logger): Promise<number> {
+  const rawUrl = flags.upstreamUrl || flags.positionals[0] || '';
+  if (!rawUrl.trim()) {
+    throw new UsageError('Usage: sublera connect <url> [--upstream-key <key>] [--model-file <path.gguf>] [--model-name <name>] [--price <usd>] [--price-hour <usd>]');
+  }
+  const url = normalizeUpstreamUrl(rawUrl);
+  const cfg = await readyConfig(flags, logger);
+  const agent = new Agent({
+    config: cfg,
+    logger,
+    simulation: false,
+    publicMode: true,
+    price: flags.price ?? 0.25,
+    priceInUsd: flags.priceIn ?? null,
+    priceOutUsd: flags.priceOut ?? flags.price ?? 0.25,
+    priceHourUsd: flags.priceHour ?? 0.5,
+    context: flags.context,
+    slots: flags.slots,
+    gpuOverride: gpuOverrideFrom(flags),
+    tokPerSec: flags.tokPerSec ?? null,
+    json: flags.json,
+    once: flags.once,
+    drainTimeoutMs: flags.drainTimeoutMs,
+    upstream: {
+      url,
+      apiKey: flags.upstreamKey ?? null,
+      modelFile: flags.modelFile ?? null,
+      modelName: flags.modelName ?? flags.model ?? null,
+    },
+  });
+  return await runAgent(agent, logger);
+}
+
+/**
+ * `sublera wrap [options] -- <command> [args...]`: launch the host's own custom inference server
+ * command with all its flags intact and bridge it straight to Sublera.
+ */
+export async function cmdWrap(flags: GlobalFlags, logger: Logger): Promise<number> {
+  const command = flags.positionals;
+  if (!command.length) {
+    throw new UsageError('Usage: sublera wrap [--price 0.20] [--price-hour 0.50] -- ./build/bin/llama-server -m model.gguf -fa on --port 8080 ...');
+  }
+  const parsed = parseWrappedCommand(command, {
+    url: flags.upstreamUrl,
+    apiKey: flags.upstreamKey ?? null,
+  });
+  const cfg = await readyConfig(flags, logger);
+  const agent = new Agent({
+    config: cfg,
+    logger,
+    simulation: false,
+    publicMode: true,
+    price: flags.price ?? 0.25,
+    priceInUsd: flags.priceIn ?? null,
+    priceOutUsd: flags.priceOut ?? flags.price ?? 0.25,
+    priceHourUsd: flags.priceHour ?? 0.5,
+    context: flags.context ?? parsed.context ?? undefined,
+    slots: flags.slots ?? parsed.slots ?? undefined,
+    gpuOverride: gpuOverrideFrom(flags),
+    tokPerSec: flags.tokPerSec ?? null,
+    json: flags.json,
+    once: flags.once,
+    drainTimeoutMs: flags.drainTimeoutMs,
+    upstream: {
+      url: parsed.url,
+      apiKey: parsed.apiKey,
+      modelFile: flags.modelFile ?? parsed.modelFile,
+      modelName: flags.modelName ?? flags.model ?? parsed.modelName,
+      wrapCommand: [parsed.binary, ...parsed.args],
+      boundWildcard: parsed.boundWildcard,
+    },
   });
   return await runAgent(agent, logger);
 }
@@ -994,6 +1078,8 @@ export function globalHelp(): string {
     '  start [code]          Connect and serve (connects this computer on the first run); with a code, serve that request',
     '  host [model]          Serve a model with no request: per 1M tokens, plus hourly rentals of the GPU.',
     '                        No model: pick from a list. --list prints the model ids',
+    '  connect <url>         Bridge Sublera to your own running llama-server / vLLM / SGLang endpoint',
+    '  wrap -- <cmd...>      Launch your own custom llama-server command and bridge it to Sublera',
     '  jobs                  Browse and claim buyer requests from the terminal',
     '  status                Show this host, wallet, and every active booking',
     '  health [live|ready]    Local fresh process/serving readiness (JSON; no server attestation)',
@@ -1012,8 +1098,10 @@ export function globalHelp(): string {
     '  --price <usd>         Public price per 1M output tokens',
     '  --price-in <usd>      Public price per 1M input tokens',
     '  --price-out <usd>     Public price per 1M output tokens',
-    '  --price-hour <usd>    host: price per hour for the full GPU (default 0.50,',
-    '                        0 = no hourly rentals, max 50); seats cost a share of it',
+    '  --price-hour <usd>    host/connect/wrap: price per hour for full GPU (default 0.50, 0 = none)',
+    '  --upstream-key <key>  connect/wrap: Bearer API key for your local llama-server / vLLM',
+    '  --model-file <path>   connect/wrap: local .gguf path to hash for SHA-256 verification',
+    '  --model-name <name>   connect/wrap: display model ID if not read from /v1/models',
     '  --gpu <name>          Correct a wrongly detected GPU name',
     '  --vram <mb>           Correct detected VRAM in MB',
     '  --tok-s <n>           Advertised tokens/sec',
@@ -1040,6 +1128,8 @@ export function globalHelp(): string {
     '  sublera start r_abc123             (the command from Take on the website)',
     '  sublera start --simulation --gpu "RTX 4060" --vram 8188',
     '  sublera host https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf --price 0.25 --price-hour 0.5',
+    '  sublera connect http://127.0.0.1:8080 --upstream-key <key> --model-file /root/model.gguf --price 0.15 --price-hour 0',
+    '  sublera wrap --price 0.15 --price-hour 0 -- ./build/bin/llama-server -m /root/model.gguf -fa on --port 8080',
     '  sublera jobs',
     '',
     'Supported hosting settings can also come from SUBLERA_* variables or',

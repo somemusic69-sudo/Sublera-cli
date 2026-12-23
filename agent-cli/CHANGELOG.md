@@ -6,6 +6,20 @@ names, flags, `SUBLET_*` variables, `agent.json` keys, exit codes, the
 `--json` output of `doctor` and `config` (versioned by `schemaVersion`), and
 the files under `~/.sublet`. A change to any of these needs a major version.
 
+## [1.7.0] - 2026-12-23
+
+### Added
+- `sublera connect <url>` attaches Sublera to an already-running OpenAI-compatible inference server
+  (`llama-server`, custom forks like `llama-mtp` or `ik_llama.cpp`, `vLLM`, or `SGLang`) with optional
+  `--upstream-key`, `--model-file` (for local SHA-256 hashing), `--model-name`, `--price`, and `--price-hour`.
+- `sublera wrap [flags] -- <command...>` spawns your own server command with all custom flags intact
+  (`-fa on`, KV cache quantization, custom `.jinja` templates, native GPU builds) and bridges it cleanly
+  to Sublera while stopping the wrapped process on exit.
+
+### Fixed
+- `sublera host --price 0` now advertises `$0.00` input price instead of applying a `$0.01` floor.
+- Suppressed false-positive "another process is using GPU memory" warnings while bridging an external server.
+
 ## [1.6.1] - 2026-12-22
 
 ### Fixed
