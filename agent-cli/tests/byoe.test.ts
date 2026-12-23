@@ -166,12 +166,46 @@ test('streamChat forwards native reasoning_content, tool_calls, and agent parame
   assert.equal(sentBody.max_tokens, 16384);
   assert.equal(sentBody.reasoning_effort, 'low');
   assert.equal(sentBody.tool_choice, 'auto');
+  assert.equal(sentBody.logprobs, undefined, 'tools + stream must omit logprobs so llama-server does not reject with 400');
+  assert.equal(sentBody.top_logprobs, undefined);
   assert.ok(Array.isArray(sentBody.tools) && sentBody.tools.length === 1);
   assert.equal(res1.finishReason, 'tool_calls');
   assert.equal(res1.reasoning, 'Need to inspect headers.');
   assert.equal(reasonings.join(''), 'Need to inspect headers.');
   assert.equal(texts.join(''), '');
   assert.equal(toolCalls.length, 2);
+
+  // Case 2: without tools, logprobs is sent; if upstream still returns 400 mentioning logprobs or reasoning_effort, retry cleanly.
+  const bodies: Array<Record<string, unknown>> = [];
+  const res2 = await streamChat('http://127.0.0.1:8080', {
+    jobId: 'agent2',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxTokens: 256,
+    temperature: 0.7,
+    reasoningEffort: 'medium',
+  }, {
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      bodies.push(body);
+      if (body.logprobs) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'logprobs is not supported with this option' } }), { status: 400 });
+      }
+      if (body.reasoning_effort) {
+        return new Response(JSON.stringify({ error: { code: 400, message: 'Unsupported reasoning_effort value' } }), { status: 400 });
+      }
+      return mkResponse([
+        JSON.stringify({ choices: [{ delta: { content: 'ok' } }] }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } }),
+        '[DONE]',
+      ]);
+    },
+  });
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[0]!.logprobs, true);
+  assert.equal(bodies[1]!.logprobs, undefined);
+  assert.equal(bodies[1]!.reasoning_effort, 'medium');
+  assert.equal(bodies[2]!.reasoning_effort, undefined);
+  assert.equal(res2.text, 'ok');
 });
 
 test('ExternalRunner surfaces stderr output when wrapped server exits during startup', async () => {

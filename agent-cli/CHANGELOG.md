@@ -6,6 +6,15 @@ names, flags, `SUBLET_*` variables, `agent.json` keys, exit codes, the
 `--json` output of `doctor` and `config` (versioned by `schemaVersion`), and
 the files under `~/.sublet`. A change to any of these needs a major version.
 
+## [1.8.1] - 2026-12-23
+
+### Fixed
+- Omit `logprobs` / `top_logprobs` on streaming requests that include `tools` so `llama-server` no longer
+  rejects agent tool-call requests with HTTP 400 (`logprobs is not supported with tools + stream`).
+  Normal chat and hidden model-verification checks continue sending `logprobs` as before.
+- Auto-retry once without `logprobs` or `reasoning_effort` if an upstream server rejects either optional
+  parameter with HTTP 400.
+
 ## [1.8.0] - 2026-12-23
 
 ### Added

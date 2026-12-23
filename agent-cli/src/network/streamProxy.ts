@@ -171,33 +171,50 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
     controller.signal.throwIfAborted();
     const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'text/event-stream' };
     if (options.apiKey?.trim()) headers.authorization = `Bearer ${options.apiKey.trim()}`;
-    const response = await fetchImpl(`${llamaUrl.replace(/\/+$/, '')}/v1/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: job.model || 'local',
-        messages: job.messages,
-        stream: true,
-        stream_options: { include_usage: true },
-        temperature: job.temperature,
-        max_tokens: job.maxTokens,
-        logprobs: true,
-        top_logprobs: TOP_ALTERNATIVES,
-        ...(job.seed != null ? { seed: job.seed } : {}),
-        ...(job.tools?.length ? { tools: job.tools } : {}),
-        ...(job.toolChoice !== undefined ? { tool_choice: job.toolChoice } : {}),
-        ...(job.parallelToolCalls !== undefined ? { parallel_tool_calls: job.parallelToolCalls } : {}),
-        ...(job.responseFormat !== undefined ? { response_format: job.responseFormat } : {}),
-        ...(job.stop !== undefined ? { stop: job.stop } : {}),
-        ...(job.topP !== undefined ? { top_p: job.topP } : {}),
-        ...(job.presencePenalty !== undefined ? { presence_penalty: job.presencePenalty } : {}),
-        ...(job.frequencyPenalty !== undefined ? { frequency_penalty: job.frequencyPenalty } : {}),
-        ...(job.reasoningEffort !== undefined ? { reasoning_effort: job.reasoningEffort } : {}),
-      }),
-      signal: controller.signal,
+    const endpoint = `${llamaUrl.replace(/\/+$/, '')}/v1/chat/completions`;
+    const buildPayload = (includeLogprobs: boolean, includeReasoningEffort: boolean) => ({
+      model: job.model || 'local',
+      messages: job.messages,
+      stream: true,
+      stream_options: { include_usage: true },
+      temperature: job.temperature,
+      max_tokens: job.maxTokens,
+      // llama-server rejects logprobs + tools + stream with HTTP 400; hidden model checks never send tools.
+      ...(includeLogprobs ? { logprobs: true, top_logprobs: TOP_ALTERNATIVES } : {}),
+      ...(job.seed != null ? { seed: job.seed } : {}),
+      ...(job.tools?.length ? { tools: job.tools } : {}),
+      ...(job.toolChoice !== undefined ? { tool_choice: job.toolChoice } : {}),
+      ...(job.parallelToolCalls !== undefined ? { parallel_tool_calls: job.parallelToolCalls } : {}),
+      ...(job.responseFormat !== undefined ? { response_format: job.responseFormat } : {}),
+      ...(job.stop !== undefined ? { stop: job.stop } : {}),
+      ...(job.topP !== undefined ? { top_p: job.topP } : {}),
+      ...(job.presencePenalty !== undefined ? { presence_penalty: job.presencePenalty } : {}),
+      ...(job.frequencyPenalty !== undefined ? { frequency_penalty: job.frequencyPenalty } : {}),
+      ...(includeReasoningEffort && job.reasoningEffort !== undefined ? { reasoning_effort: job.reasoningEffort } : {}),
     });
-    if (!response.ok || !response.body) {
+
+    let includeLogprobs = !job.tools?.length;
+    let includeReasoningEffort = job.reasoningEffort !== undefined;
+    let response: Response;
+    for (let attempt = 0; ; attempt++) {
+      response = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(buildPayload(includeLogprobs, includeReasoningEffort)),
+        signal: controller.signal,
+      });
+      if (response.ok && response.body) break;
       const body = await response.text().catch(() => '');
+      if (response.status === 400 && attempt < 2) {
+        if (includeLogprobs && /logprob/i.test(body)) {
+          includeLogprobs = false;
+          continue;
+        }
+        if (includeReasoningEffort && /reasoning[_ -]?effort/i.test(body)) {
+          includeReasoningEffort = false;
+          continue;
+        }
+      }
       throw new Error(`llama-server returned ${response.status}${body ? `: ${body.slice(0, 300)}` : ''}`);
     }
     const parser = new SseParser();

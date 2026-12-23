@@ -1,7 +1,7 @@
 import { brandEnv } from './util/env.js';
 
 export const BRAND = 'Sublera';
-export const VERSION = '1.8.0';
+export const VERSION = '1.8.1';
 /** Lowest supported Node.js; matches "engines" in package.json (tar 8, which unpacks llama.cpp, needs Node 22). */
 export const MIN_NODE = '22.0.0';
 export const AGENT_NAME = 'sublera-cli';
