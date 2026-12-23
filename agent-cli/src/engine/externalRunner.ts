@@ -158,7 +158,12 @@ export class ExternalRunner extends EventEmitter {
       });
       this.child = child;
       this._pid = child.pid ?? null;
-      const handleLine = (line: string) => {
+      const recentLogs: string[] = [];
+      const handleLine = (line: string, record = true) => {
+        if (record) {
+          recentLogs.push(line);
+          if (recentLogs.length > 6) recentLogs.shift();
+        }
         this.options.onLog?.(line);
         this.logStream?.write(`${new Date().toISOString()} ${line}\n`);
       };
@@ -182,13 +187,13 @@ export class ExternalRunner extends EventEmitter {
           this.setStatus('stopped');
           return;
         }
-        handleLine(`wrapped server exited (${code ?? signal ?? 'unknown'})`);
+        handleLine(`wrapped server exited (${code ?? signal ?? 'unknown'})`, false);
         if (!ready) return;
         this.setStatus('failed');
         this.emit('fatal', new Error(`Wrapped inference server exited unexpectedly (${code ?? signal ?? 'unknown'})`));
       });
       try {
-        const info = await this.waitForReady(child);
+        const info = await this.waitForReady(child, recentLogs, logFile);
         ready = true;
         this._info = info;
         this.setStatus('ready');
@@ -217,14 +222,17 @@ export class ExternalRunner extends EventEmitter {
     }
   }
 
-  private async waitForReady(child: ChildProcess | null): Promise<ExternalInfo> {
+  private async waitForReady(child: ChildProcess | null, recentLogs: string[] = [], logFile?: string): Promise<ExternalInfo> {
     const timeoutMs = this.options.healthTimeoutMs ?? (child ? 300_000 : 15_000);
     const started = Date.now();
     let lastError = '';
     while (Date.now() - started < timeoutMs) {
       if (this.stopping) throw new Error('Upstream server startup was cancelled');
       if (child && (child.exitCode != null || !this.child)) {
-        throw new Error(`Wrapped server exited during startup (${child.exitCode ?? 'signal'})`);
+        await sleep(50);
+        const tail = recentLogs.length ? `\n${recentLogs.map((l) => `  ${l}`).join('\n')}` : '';
+        const logHint = logFile ? `\nFull log: ${logFile}` : '';
+        throw new Error(`Wrapped server exited during startup (${child.exitCode ?? 'signal'})${tail}${logHint}`);
       }
       try {
         const probe = await this.probeOnce();

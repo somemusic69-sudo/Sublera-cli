@@ -126,8 +126,19 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
   let chunkCount = 0;
   let probed = 0;
   let pending: TokenPosition[] = [];
+  let inReasoning = false;
   let completed = false;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+  const emitPiece = (piece: string) => {
+    if (!piece) return;
+    if (text.length + piece.length > 16 * 1024 * 1024) throw new Error('llama-server output exceeds limit');
+    if (firstTokenAt == null) firstTokenAt = Date.now();
+    text += piece;
+    chunkCount++;
+    options.onChunk?.(piece, pending);
+    pending = [];
+  };
 
   try {
     controller.signal.throwIfAborted();
@@ -158,7 +169,14 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
     const decoder = new TextDecoder();
     const consume = (event: string) => {
         if (completed) return;
-        if (event === '[DONE]') { completed = true; return; }
+        if (event === '[DONE]') {
+          if (inReasoning) {
+            inReasoning = false;
+            emitPiece('\n</think>');
+          }
+          completed = true;
+          return;
+        }
         let json: Record<string, unknown>;
         try {
           json = JSON.parse(event) as Record<string, unknown>;
@@ -192,14 +210,23 @@ export async function streamChat(llamaUrl: string, job: ProxyJob, options: Strea
             pending.push(position);
             probed++;
           }
-          const piece = deltaContent(delta.content);
-          if (piece) {
-            if (text.length + piece.length > 16 * 1024 * 1024) throw new Error('llama-server output exceeds limit');
-            if (firstTokenAt == null) firstTokenAt = Date.now();
-            text += piece;
-            chunkCount++;
-            options.onChunk?.(piece, pending);
-            pending = [];
+          const reasoning = deltaContent(delta.reasoning_content ?? delta.reasoning);
+          const content = deltaContent(delta.content);
+          if (reasoning) {
+            if (!inReasoning) {
+              inReasoning = true;
+              emitPiece(`<think>\n${reasoning}`);
+            } else {
+              emitPiece(reasoning);
+            }
+          }
+          if (content) {
+            if (inReasoning) {
+              inReasoning = false;
+              emitPiece(`\n</think>\n\n${content}`);
+            } else {
+              emitPiece(content);
+            }
           }
           if (typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
         }

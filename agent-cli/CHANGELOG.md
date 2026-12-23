@@ -6,6 +6,15 @@ names, flags, `SUBLET_*` variables, `agent.json` keys, exit codes, the
 `--json` output of `doctor` and `config` (versioned by `schemaVersion`), and
 the files under `~/.sublet`. A change to any of these needs a major version.
 
+## [1.7.1] - 2026-12-23
+
+### Fixed
+- Forward `delta.reasoning_content` / `delta.reasoning` wrapped in `<think>...</think>` so thinking models
+  (Qwen3, Qwen4, DeepSeek-R1, GLM-5, vLLM, SGLang) pass Sublera benchmarks and stream full output cleanly
+  without requiring `--reasoning-format none`.
+- Surface the last few lines of wrapped server stderr directly in the terminal when `sublera wrap` exits
+  during startup.
+
 ## [1.7.0] - 2026-12-23
 
 ### Added

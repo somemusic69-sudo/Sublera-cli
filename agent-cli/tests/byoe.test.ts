@@ -120,3 +120,58 @@ test('ExternalRunner connects with Bearer auth, reads /props + /v1/models, and s
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('streamChat forwards delta.reasoning_content wrapped in <think> tags for thinking models', async () => {
+  const mkResponse = (events: string[]) => new Response(
+    new ReadableStream({
+      start(controller) {
+        const enc = new TextEncoder();
+        for (const e of events) controller.enqueue(enc.encode(`data: ${e}\n\n`));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+
+  // Case 1: reasoning_content followed by content
+  const chunks1: string[] = [];
+  const res1 = await streamChat('http://127.0.0.1:8080', {
+    jobId: 'think1', messages: [{ role: 'user', content: '2+2' }], maxTokens: 32, temperature: 0.2,
+  }, {
+    fetchImpl: async () => mkResponse([
+      JSON.stringify({ choices: [{ delta: { reasoning_content: 'Adding 2 and 2' }, logprobs: { content: [{ token: 'Adding', logprob: -0.2, top_logprobs: [{ token: 'Adding', logprob: -0.2 }] }] } }] }),
+      JSON.stringify({ choices: [{ delta: { reasoning_content: ' gives 4.' } }] }),
+      JSON.stringify({ choices: [{ delta: { content: '4' } }] }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 8, total_tokens: 12 } }),
+      '[DONE]',
+    ]),
+    onChunk: (t) => chunks1.push(t),
+  });
+  assert.equal(res1.text, '<think>\nAdding 2 and 2 gives 4.\n</think>\n\n4');
+  assert.equal(chunks1.join(''), '<think>\nAdding 2 and 2 gives 4.\n</think>\n\n4');
+
+  // Case 2: max_tokens hit during thinking (reasoning_content only, like a 96-token benchmark)
+  const chunks2: string[] = [];
+  const res2 = await streamChat('http://127.0.0.1:8080', {
+    jobId: 'think2', messages: [{ role: 'user', content: 'bench' }], maxTokens: 96, temperature: 0.7,
+  }, {
+    fetchImpl: async () => mkResponse([
+      JSON.stringify({ choices: [{ delta: { reasoning_content: 'Step 1...' } }] }),
+      JSON.stringify({ choices: [{ delta: { reasoning_content: ' Step 2...' } }] }),
+      JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 96, total_tokens: 106 } }),
+      '[DONE]',
+    ]),
+    onChunk: (t) => chunks2.push(t),
+  });
+  assert.equal(res2.text, '<think>\nStep 1... Step 2...\n</think>');
+  assert.ok(chunks2.length >= 2);
+});
+
+test('ExternalRunner surfaces stderr output when wrapped server exits during startup', async () => {
+  const runner = new ExternalRunner({
+    url: 'http://127.0.0.1:59999',
+    wrapCommand: [process.execPath, '-e', 'console.error("missing gguf checkpoint"); process.exit(1);'],
+    healthTimeoutMs: 5_000,
+  });
+  await assert.rejects(runner.start(), /missing gguf checkpoint/);
+});
