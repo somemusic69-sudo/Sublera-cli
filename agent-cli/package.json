@@ -54,7 +54,7 @@
     "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "adm-zip": "^0.6.1",
+    "adm-zip": "^0.7.2",
     "tar": "^8.0.4",
     "undici": "^7.30.2",
     "ws": "^8.18.0"
